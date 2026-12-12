@@ -1,11 +1,10 @@
 
 import os
 import time
-import hmac
-import hashlib
-import sqlite3
-import threading
 import requests
+import threading
+import hashlib
+import hmac
 
 from flask import Flask, request, abort
 
@@ -14,15 +13,15 @@ app = Flask(__name__)
 TG_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 MONO_TOKEN = os.getenv("MONO_TOKEN", "")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-IBAN = os.getenv("MONO_FOP_IBAN", "").replace(" ", "")
 URL = os.environ["RENDER_EXTERNAL_URL"]
-
-DB_PATH = os.getenv("DB_PATH", "/tmp/payments.db")
 
 TG = f"https://api.telegram.org/bot{TG_TOKEN}"
 MONO = "https://api.monobank.ua"
 
 SECRET = hashlib.sha256(TG_TOKEN.encode()).hexdigest()
+
+sent = set()
+started = int(time.time())
 
 
 @app.route("/")
@@ -48,10 +47,10 @@ def webhook():
         return {
             "method": "sendMessage",
             "chat_id": chat,
-            "text": f"Chat ID: {chat}"
+            "text": str(chat)
         }
 
-    if chat and str(chat) == CHAT_ID and text == "/test":
+    if str(chat) == CHAT_ID and text == "/test":
         return {
             "method": "sendMessage",
             "chat_id": chat,
@@ -61,158 +60,90 @@ def webhook():
     return "OK"
 
 
-def get_fop_account():
-    response = requests.get(
+def get_account():
+    r = requests.get(
         MONO + "/personal/client-info",
         headers={"X-Token": MONO_TOKEN},
         timeout=20
     )
 
-    print("MONO CLIENT STATUS:", response.status_code, flush=True)
-    response.raise_for_status()
+    print("MONO CLIENT STATUS:", r.status_code, flush=True)
+    r.raise_for_status()
 
-    data = response.json()
+    data = r.json()
     accounts = list(data.get("accounts", []))
 
     for client in data.get("managedClients", []):
         accounts.extend(client.get("accounts", []))
 
-    for account in accounts:
-        if (
-            account.get("type") == "fop"
-            and account.get("iban") == IBAN
-            and account.get("currencyCode") == 980
-        ):
-            return account["id"]
+    eligible = {
+        a["id"] for a in accounts
+        if a.get("type") == "fop"
+        and a.get("currencyCode") == 980
+    }
+
+    if len(eligible) == 1:
+        return next(iter(eligible))
 
     return None
 
 
-def send_message(amount):
-    text = f"+{amount // 100},{amount % 100:02d} грн"
-
-    response = requests.post(
-        TG + "/sendMessage",
-        json={
-            "chat_id": CHAT_ID,
-            "text": text
-        },
-        timeout=15
-    )
-
-    return response.ok and response.json().get("ok")
-
-
 def monitor():
-    if not MONO_TOKEN or not CHAT_ID or not IBAN:
+    if not MONO_TOKEN or not CHAT_ID:
         print("CONFIGURATION REQUIRED", flush=True)
         return
 
-    account_id = None
+    try:
+        account = get_account()
+    except Exception:
+        print("MONO CONNECTION ERROR", flush=True)
+        return
 
-    while not account_id:
-        try:
-            account_id = get_fop_account()
+    if not account:
+        print("ONE FOP ACCOUNT REQUIRED", flush=True)
+        return
 
-            if not account_id:
-                print("FOP ACCOUNT NOT FOUND", flush=True)
-                return
-
-        except Exception:
-            print("MONO CONNECTION ERROR", flush=True)
-            time.sleep(65)
-
-    print("FOP ACCOUNT CONNECTED", flush=True)
-
-    db = sqlite3.connect(DB_PATH)
-
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS sent (
-            id TEXT PRIMARY KEY
-        )
-    """)
-
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS config (
-            started INTEGER
-        )
-    """)
-
-    row = db.execute(
-        "SELECT started FROM config LIMIT 1"
-    ).fetchone()
-
-    if row:
-        started = row[0]
-    else:
-        started = int(time.time())
-
-        db.execute(
-            "INSERT INTO config VALUES (?)",
-            (started,)
-        )
-
-    db.commit()
-
-    time.sleep(65)
+    print("MONO ACCOUNT CONNECTED", flush=True)
 
     while True:
         try:
             now = int(time.time())
             since = max(started, now - 86400)
 
-            response = requests.get(
+            r = requests.get(
                 f"{MONO}/personal/statement/"
-                f"{account_id}/{since}/{now}",
+                f"{account}/{since}/{now}",
                 headers={"X-Token": MONO_TOKEN},
                 timeout=20
             )
 
-            print(
-                "MONO API STATUS:",
-                response.status_code,
-                flush=True
-            )
+            print("MONO API STATUS:", r.status_code, flush=True)
+            r.raise_for_status()
 
-            response.raise_for_status()
-
-            items = sorted(
-                response.json(),
-                key=lambda x: x.get("time", 0)
-            )
-
-            for item in items:
+            for item in reversed(r.json()):
                 amount = item.get("amount", 0)
-                transaction_id = item.get("id")
+                tid = item.get("id")
 
-                if not transaction_id:
+                if not tid or tid in sent:
                     continue
 
-                if amount <= 0:
+                if amount <= 0 or item.get("hold", False):
                     continue
 
-                if item.get("hold", False):
-                    continue
+                text = f"+{amount // 100},{amount % 100:02d} грн"
 
-                exists = db.execute(
-                    "SELECT id FROM sent WHERE id = ?",
-                    (transaction_id,)
-                ).fetchone()
+                response = requests.post(
+                    TG + "/sendMessage",
+                    json={
+                        "chat_id": CHAT_ID,
+                        "text": text
+                    },
+                    timeout=15
+                )
 
-                if exists:
-                    continue
-
-                if send_message(amount):
-                    db.execute(
-                        "INSERT INTO sent VALUES (?)",
-                        (transaction_id,)
-                    )
-                    db.commit()
-
+                if response.ok and response.json().get("ok"):
+                    sent.add(tid)
                     print("NOTIFICATION SENT", flush=True)
-
-                else:
-                    print("TELEGRAM SEND ERROR", flush=True)
 
         except Exception:
             print("MONITOR ERROR", flush=True)
@@ -221,7 +152,7 @@ def monitor():
 
 
 try:
-    response = requests.post(
+    requests.post(
         TG + "/setWebhook",
         json={
             "url": URL + "/webhook",
@@ -229,11 +160,8 @@ try:
         },
         timeout=15
     )
-
-    print("TELEGRAM STATUS:", response.status_code, flush=True)
-
 except requests.RequestException:
-    print("TELEGRAM WEBHOOK ERROR", flush=True)
+    print("TELEGRAM CONNECTION ERROR", flush=True)
 
 
 threading.Thread(
