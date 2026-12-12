@@ -50,3 +50,21 @@ try:
     print("Webhook status:", response.status_code)
 except requests.RequestException:
     print("Webhook setup failed")
+
+import time
+
+MONO_TOKEN = os.environ.get("MONO_TOKEN")
+
+if MONO_TOKEN:
+    try:
+        response = requests.get(
+            "https://api.monobank.ua/api/merchant/statement",
+            headers={"X-Token": MONO_TOKEN},
+            params={"from": int(time.time()) - 3600},
+            timeout=10
+        )
+        print("MONO API STATUS:", response.status_code)
+    except requests.RequestException:
+        print("MONO API CONNECTION ERROR")
+else:
+    print("MONO TOKEN NOT CONFIGURED")
